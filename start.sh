@@ -10,15 +10,18 @@
 # Запуск:
 #   ./start.sh        — интерактивно
 #   ./start.sh 2      — сразу создать новую стратегию (бета)
-#   ./start.sh 3      — сразу запустить существующую стратегию
+#   ./start.sh 3      — сразу запустить стандартный сетап
+#   ./start.sh profile tls-multisplit|http-multisplit|quic-fake|standard
+#                    — запустить один из готовых сетапов (для веб-панели)
 #
 # Переменные окружения (необязательно):
 #   DOMAIN=rutracker.org  — домен проверки
-#   SCANLEVEL=quick       — уровень проверки (quick|standard|force)
+#   SCANLEVEL=quick       — уровень проверки (veryquick|quick|standard|force)
 #   REPEATS=1             — число повторов теста
 #   CANDIDATES=5          — сколько кандидатов перебрать в бете
 #
-# Требования: Linux, root (sudo ./start.sh), nftables, curl, make.
+# Требования: Linux, root (sudo ./start.sh), nftables, curl и заранее собранный nfqws2.
+# Не запускайте компилятор от root; веб-панель собирает движок от имени владельца checkout.
 # BSD/Windows: мастер не поддерживает — используйте install_easy.sh и мануал.
 # ============================================================================
 set -euo pipefail
@@ -33,6 +36,10 @@ REPEATS="${REPEATS:-1}"
 CANDIDATES="${CANDIDATES:-5}"
 QNUM=200
 NFT_TABLE="zt_start"
+NFT_CREATED=0
+SYSCTL_KEY="net.netfilter.nf_conntrack_tcp_be_liberal"
+SYSCTL_OLD=""
+SYSCTL_CHANGED=0
 
 say()  { printf '%s\n' "$*"; }
 warn() { printf '\033[1;33m%s\033[0m\n' "$*" >&2; }
@@ -56,38 +63,50 @@ check_prereq() {
         || die "запускайте от root: sudo ./start.sh"
     command -v nft  >/dev/null 2>&1 || die "не найден nft. Установите nftables (apt install nftables)."
     command -v curl >/dev/null 2>&1 || die "не найден curl. Установите его."
-    if [ ! -x "$NFQWS2" ]; then
-        say "nfqws2 не найден. Пытаюсь собрать (make)..."
-        if ! make -C "$WBASE" 2>&1 | tail -n 15; then
-            die "не удалось собрать nfqws2. Проверьте зависимости (cc, make, libnl, luajit) и соберите nfq2 вручную."
-        fi
-    fi
-    [ -x "$NFQWS2" ] || die "nfqws2 всё ещё не найден после make: $NFQWS2"
+    [ -x "$NFQWS2" ] || die "nfqws2 не найден: $NFQWS2. Соберите или установите движок от обычного пользователя, затем запустите мастер снова."
 }
 
 # ------------------------------------------------- nftables
 start_fw() {
-    nft delete table inet "$NFT_TABLE" 2>/dev/null || true
-    nft create table inet "$NFT_TABLE"
-    nft add chain inet "$NFT_TABLE" post "{type filter hook postrouting priority 101;}"
-    nft add rule inet "$NFT_TABLE" post meta mark and 0x40000000 == 0 tcp dport "{80,443}" ct original packets 1-12 queue num $QNUM bypass
-    nft add rule inet "$NFT_TABLE" post meta mark and 0x40000000 == 0 udp dport "{443}" ct original packets 1-12 queue num $QNUM bypass
-    nft add chain inet "$NFT_TABLE" pre  "{type filter hook prerouting priority -101;}"
-    nft add rule inet "$NFT_TABLE" pre meta mark and 0x40000000 == 0 tcp sport "{80,443}" ct reply packets 1-12 queue num $QNUM bypass
-    nft add rule inet "$NFT_TABLE" pre meta mark and 0x40000000 == 0 udp sport "{443}" ct reply packets 1-12 queue num $QNUM bypass
-    nft add chain inet "$NFT_TABLE" predefrag "{type filter hook output priority -401;}"
-    nft add rule inet "$NFT_TABLE" predefrag "mark & 0x40000000 != 0x00000000 notrack"
-    sysctl net.netfilter.nf_conntrack_tcp_be_liberal=1 >/dev/null 2>&1 || true
+    # Не удаляем чужую таблицу с тем же именем. Если имя занято, безопаснее
+    # остановиться и дать пользователю проверить правила вручную.
+    nft create table inet "$NFT_TABLE" || return 1
+    NFT_CREATED=1
+    nft add chain inet "$NFT_TABLE" post "{type filter hook postrouting priority 101;}" || return 1
+    nft add rule inet "$NFT_TABLE" post meta mark and 0x40000000 == 0 tcp dport "{80,443}" ct original packets 1-12 queue num $QNUM bypass || return 1
+    nft add rule inet "$NFT_TABLE" post meta mark and 0x40000000 == 0 udp dport "{443}" ct original packets 1-12 queue num $QNUM bypass || return 1
+    nft add chain inet "$NFT_TABLE" pre  "{type filter hook prerouting priority -101;}" || return 1
+    nft add rule inet "$NFT_TABLE" pre meta mark and 0x40000000 == 0 tcp sport "{80,443}" ct reply packets 1-12 queue num $QNUM bypass || return 1
+    nft add rule inet "$NFT_TABLE" pre meta mark and 0x40000000 == 0 udp sport "{443}" ct reply packets 1-12 queue num $QNUM bypass || return 1
+    nft add chain inet "$NFT_TABLE" predefrag "{type filter hook output priority -401;}" || return 1
+    nft add rule inet "$NFT_TABLE" predefrag "mark & 0x40000000 != 0x00000000 notrack" || return 1
+
+    SYSCTL_OLD="$(sysctl -n "$SYSCTL_KEY" 2>/dev/null || true)"
+    if [ -n "$SYSCTL_OLD" ] && [ "$SYSCTL_OLD" != 1 ]; then
+        if sysctl "$SYSCTL_KEY=1" >/dev/null 2>&1; then
+            SYSCTL_CHANGED=1
+        fi
+    fi
 }
 
 stop_fw() {
-    nft delete table inet "$NFT_TABLE" 2>/dev/null || true
+    local current
+    if [ "$NFT_CREATED" = 1 ]; then
+        nft delete table inet "$NFT_TABLE" 2>/dev/null || true
+        NFT_CREATED=0
+    fi
+    if [ "$SYSCTL_CHANGED" = 1 ]; then
+        current="$(sysctl -n "$SYSCTL_KEY" 2>/dev/null || true)"
+        [ "$current" != 1 ] || sysctl "$SYSCTL_KEY=$SYSCTL_OLD" >/dev/null 2>&1 || true
+        SYSCTL_CHANGED=0
+    fi
 }
 
 # ------------------------------------------------- tokens / launcher
 FPID=""
 TESTPID=""
 LAUNCHED_PID=""
+TMPLOG=""
 
 kill_test_daemon() {
     [ -z "$TESTPID" ] && return 0
@@ -107,6 +126,7 @@ cleanup() {
     kill_test_daemon
     kill_real_daemon
     stop_fw
+    [ -z "$TMPLOG" ] || rm -f "$TMPLOG" 2>/dev/null || true
 }
 
 trap cleanup EXIT
@@ -145,6 +165,9 @@ launch_nfqws2() {
 }
 
 STD_STRAT="--filter-tcp=80 --filter-l7=http --payload=http_req --lua-desync=fake:blob=fake_default_http:tcp_md5 --lua-desync=multisplit:pos=method+2 --new --filter-tcp=443 --filter-l7=tls --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_md5:tcp_seq=-10000 --lua-desync=multidisorder:pos=1,midsld --new"
+TLS_MULTISPLIT_STRAT="--filter-tcp=443 --filter-l7=tls --payload=tls_client_hello --lua-desync=fake:blob=fake_default_tls:tcp_md5:tcp_seq=-10000 --lua-desync=multisplit:pos=1 --new"
+HTTP_MULTISPLIT_STRAT="--filter-tcp=80 --filter-l7=http --payload=http_req --lua-desync=fake:blob=fake_default_http:tcp_md5 --lua-desync=multisplit:pos=method+2 --new"
+QUIC_FAKE_STRAT="--filter-udp=443 --filter-l7=quic --payload=quic_initial --lua-desync=fake:blob=fake_default_quic:repeats=6 --new"
 
 launch_forever() {
     local args="$1"
@@ -166,7 +189,7 @@ launch_forever() {
     done
 
     local code=0
-    if ! wait "$FPID" 2>/dev/null; then code=$?; fi
+    if wait "$FPID" 2>/dev/null; then code=0; else code=$?; fi
     FPID=""
     say ""
     warn "nfqws2 завершился с кодом $code — стратегия, возможно, не работает."
@@ -184,6 +207,21 @@ mode_existing() {
     launch_forever "$STD_STRAT"
 }
 
+# ------------------------------------------------- готовые сетапы для веб-панели
+mode_profile() {
+    local profile="$1" args
+    case "$profile" in
+        standard) args="$STD_STRAT" ;;
+        tls-multisplit) args="$TLS_MULTISPLIT_STRAT" ;;
+        http-multisplit) args="$HTTP_MULTISPLIT_STRAT" ;;
+        quic-fake) args="$QUIC_FAKE_STRAT" ;;
+        *) die "неизвестный сетап: $profile" ;;
+    esac
+    say "--- Запускаю сетап: $profile ---"
+    start_fw || die "не удалось применить nftables правила (смотрите вывод выше)"
+    launch_forever "$args"
+}
+
 # ------------------------------------------------- режим 1: проверка
 mode_check() {
     say "--- Режим 1: проверка стратегий ---"
@@ -191,30 +229,53 @@ mode_check() {
     say "Запускаю проверку (blockcheck2). Это может занять несколько минут..."
     say "----------------------------------------"
 
-    local tmpout
+    local tmpout ipvs enable_http enable_tls12 enable_tls13 enable_quic ipver
+    ipvs="${IPVS:-4}"
+    enable_http="${ENABLE_HTTP:-1}"
+    enable_tls12="${ENABLE_HTTPS_TLS12:-1}"
+    enable_tls13="${ENABLE_HTTPS_TLS13:-0}"
+    enable_quic="${ENABLE_HTTP3:-0}"
+    case "$ipvs" in 4|6|46) ;; *) die "IPVS должен быть 4, 6 или 46" ;; esac
+    for enabled in "$enable_http" "$enable_tls12" "$enable_tls13" "$enable_quic"; do
+        case "$enabled" in 0|1) ;; *) die "переключатели протоколов должны быть равны 0 или 1" ;; esac
+    done
+    [ "$enable_http$enable_tls12$enable_tls13$enable_quic" != 0000 ] || die "выберите хотя бы один протокол для проверки"
+    case "$SCANLEVEL" in veryquick|quick|standard|force) ;; *) die "SCANLEVEL должен быть veryquick, quick, standard или force" ;; esac
+    case "$REPEATS" in ''|*[!0-9]*) die "REPEATS должен быть числом от 1 до 5" ;; esac
+    [ "$REPEATS" -ge 1 ] && [ "$REPEATS" -le 5 ] || die "REPEATS должен быть числом от 1 до 5"
+
     tmpout="$(mktemp /tmp/zapret2-wizard-check-XXXXXX.log)"
+    TMPLOG="$tmpout"
 
     env BATCH=1 \
         TEST=standard \
         DOMAINS="$DOMAIN" \
-        IPVS=4 \
-        ENABLE_HTTP=1 \
-        ENABLE_HTTPS_TLS12=1 \
-        ENABLE_HTTPS_TLS13=0 \
-        ENABLE_HTTP3=0 \
+        IPVS="$ipvs" \
+        ENABLE_HTTP="$enable_http" \
+        ENABLE_HTTPS_TLS12="$enable_tls12" \
+        ENABLE_HTTPS_TLS13="$enable_tls13" \
+        ENABLE_HTTP3="$enable_quic" \
         TLS13= \
         HTTP3= \
         SKIP_DNSCHECK=1 \
         REPEATS="$REPEATS" \
         PARALLEL=0 \
         SCANLEVEL="$SCANLEVEL" \
-        bash "$WBASE/blockcheck2.sh" >"$tmpout" 2>&1 || true
+        bash "$WBASE/blockcheck2.sh" >"$tmpout" 2>&1 &
+    TESTPID=$!
+    wait "$TESTPID" 2>/dev/null || true
+    TESTPID=""
 
     tail -n 40 "$tmpout"
 
+    case "$ipvs" in 6) ipver=6 ;; *) ipver=4 ;; esac
     local line args
     line="$(sed -n '/^\* SUMMARY/,$p' "$tmpout" 2>/dev/null \
-        | grep -E " ipv4 $DOMAIN : nfqws2 " | head -n 1 || true)"
+        | grep -F " ipv$ipver $DOMAIN : nfqws2 " | head -n 1 || true)"
+    if [ -z "$line" ] && [ "$ipvs" = 46 ]; then
+        line="$(sed -n '/^\* SUMMARY/,$p' "$tmpout" 2>/dev/null \
+            | grep -F " ipv6 $DOMAIN : nfqws2 " | head -n 1 || true)"
+    fi
 
     if [ -z "$line" ]; then
         warn "Не найдена работающая стратегия. Использую стандартную встроенную."
@@ -235,6 +296,7 @@ mode_check() {
     fi
 
     rm -f "$tmpout"
+    TMPLOG=""
 
     say ""
     start_fw || die "не удалось применить nftables правила"
@@ -341,9 +403,16 @@ menu() {
 }
 
 main() {
-    local mode="${1:-}"
-    if [ -n "$mode" ] && [ "$mode" != "1" ] && [ "$mode" != "2" ] && [ "$mode" != "3" ]; then
-        die "неизвестная цифра: $mode (1/2/3)"
+    local mode="${1:-}" profile=""
+    if [ "$mode" = profile ]; then
+        [ "$#" = 2 ] || die "использование: ./start.sh profile standard|tls-multisplit|http-multisplit|quic-fake"
+        profile="$2"
+        case "$profile" in
+            standard|tls-multisplit|http-multisplit|quic-fake) ;;
+            *) die "неизвестный сетап: $profile" ;;
+        esac
+    elif [ -n "$mode" ] && [ "$mode" != "1" ] && [ "$mode" != "2" ] && [ "$mode" != "3" ]; then
+        die "неизвестный режим: $mode (1/2/3/profile)"
     fi
 
     banner
@@ -358,7 +427,8 @@ main() {
         1) mode_check ;;
         2) mode_random ;;
         3) mode_existing ;;
-        *) die "неизвестная цифра: $mode" ;;
+        profile) mode_profile "$profile" ;;
+        *) die "неизвестный режим: $mode" ;;
     esac
 }
 
