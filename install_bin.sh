@@ -49,12 +49,11 @@ select_test_method()
 			TEST=find
 			FIND=find
 		elif exists busybox; then
-			busybox find /jGHUa3fh1A 2>/dev/null
-			# 127 - command not found
-			[ "$?" = 127 ] || {
+			# Probe the applet on a standard path; this does not modify the filesystem.
+			if busybox find /dev/null >/dev/null 2>&1; then
 				TEST=find
 				FIND="busybox find"
-			}
+			fi
 		fi
 	# ash and dash try to execute invalid executables as a script. they interpret binary garbage with possible negative consequences
 	# bash and zsh do not do this

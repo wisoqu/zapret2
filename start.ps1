@@ -12,7 +12,8 @@ start.ps1 — мастер zapret2 для Windows (простая автомат
 Запуск:
   .\start.ps1            — вопросы
   .\start.ps1 2          — сразу запустить бета-рандомизатор
-  .\start.ps1 3          — сразу запустить существующую стратегию
+  .\start.ps1 3          — сразу запустить стандартную стратегию
+  .\start.ps1 profile standard|tls-multisplit|http-multisplit|quic-fake
 
 Переменные окружения (необязательно):
   DOMAIN=rutracker.org   — домен для проверки
@@ -131,7 +132,11 @@ function Launch-Winws2 {
         "--lua-init=@$luaAnti"
     ) + $StrategyArgs
 
-    $proc = Start-Process -FilePath $script:Winws2Exe -ArgumentList $args -WindowStyle Normal -PassThru
+    $windowStyle = if ($env:ZAPRET2_UI -eq '1') { 'Hidden' } else { 'Normal' }
+    $proc = Start-Process -FilePath $script:Winws2Exe -ArgumentList $args -WindowStyle $windowStyle -PassThru
+    if ($env:ZAPRET2_UI -eq '1') {
+        Write-Host ("ZAPRET2_UI_PID={0}" -f $proc.Id)
+    }
     return $proc
 }
 
@@ -196,6 +201,41 @@ function Mode-Existing {
     Write-Step "Стандартная стратегия проекта (fake + multisplit/multidisorder)."
     Write-Host ''
     Launch-Forever $StdStrategy
+}
+
+function Mode-Profile {
+    param([string]$Profile)
+    $strategy = @()
+    switch ($Profile) {
+        'standard' {
+            $strategy = $StdStrategy
+        }
+        'tls-multisplit' {
+            $strategy = @(
+                '--filter-tcp=443','--filter-l7=tls','--payload=tls_client_hello',
+                '--lua-desync=fake:blob=fake_default_tls:tcp_md5:tcp_seq=-10000',
+                '--lua-desync=multisplit:pos=1','--new'
+            )
+        }
+        'http-multisplit' {
+            $strategy = @(
+                '--filter-tcp=80','--filter-l7=http','--payload=http_req',
+                '--lua-desync=fake:blob=fake_default_http:tcp_md5',
+                '--lua-desync=multisplit:pos=method+2','--new'
+            )
+        }
+        'quic-fake' {
+            $strategy = @(
+                '--filter-udp=443','--filter-l7=quic','--payload=quic_initial',
+                '--lua-desync=fake:blob=fake_default_quic:repeats=6','--new'
+            )
+        }
+        default {
+            Err-Exit "Неизвестный сетап: $Profile"
+        }
+    }
+    Write-Step "--- Запускаю сетап: $Profile ---" 'Green'
+    Launch-Forever $strategy
 }
 
 function Mode-Check {
@@ -301,9 +341,16 @@ function Get-Mode {
 }
 
 $mode = ''
+$profile = ''
 if ($args.Count -ge 1 -and $args[0]) {
     $mode = "$($args[0])"
-    if ($mode -notin @('1', '2', '3')) { Err-Exit "неизвестная цифра: $mode (1/2/3)" }
+    if ($mode -eq 'profile') {
+        if ($args.Count -ne 2) { Err-Exit 'использование: .\start.ps1 profile standard|tls-multisplit|http-multisplit|quic-fake' }
+        $profile = "$($args[1])"
+        if ($profile -notin @('standard', 'tls-multisplit', 'http-multisplit', 'quic-fake')) { Err-Exit "неизвестный сетап: $profile" }
+    } elseif ($mode -notin @('1', '2', '3')) {
+        Err-Exit "неизвестный режим: $mode (1/2/3/profile)"
+    }
 }
 
 Show-Banner
@@ -328,4 +375,5 @@ switch ($mode) {
     '1' { Mode-Check }
     '2' { Mode-Random }
     '3' { Mode-Existing }
+    'profile' { Mode-Profile $profile }
 }
